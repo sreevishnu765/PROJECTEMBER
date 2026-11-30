@@ -37,6 +37,8 @@ MAX_TOTAL_BYTES = 15 * 1024 * 1024
 MAX_TEXT_CHARS = 12_000        # injected per file
 MAX_CONTEXT_CHARS = 24_000     # injected per turn, all files together
 STICKY_TURNS = 5
+MAX_SHEET_ROWS = 150           # rows shown per worksheet
+MAX_SHEET_COLS = 30            # columns shown per worksheet
 MAX_WARM_BLOCKS = 3            # earlier attachments stay available next to the newest ("those images")
 
 BLOCKED_EXTS = {".exe", ".dll", ".msi", ".scr", ".com", ".bat", ".cmd", ".vbs", ".lnk"}
@@ -66,6 +68,10 @@ def _kind_for(ext: str, data: bytes) -> str:
         return "image"
     if ext == ".pdf":
         return "pdf"
+    if ext in (".xlsx", ".xlsm"):
+        return "sheet"
+    if ext == ".xls":
+        return "xls"
     if ext in TEXT_EXTS and b"\x00" not in data[:2048]:
         return "text"
     return "other"
@@ -146,6 +152,65 @@ def _read_pdf(path: str) -> "tuple[str, str | None]":
         return "\n\n".join(parts), None
     except Exception as e:  # encrypted, corrupt, ...
         return "", f"couldn't read the PDF ({type(e).__name__})"
+
+
+def _cell_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("|", "/").strip()
+    return text[:200]
+
+
+def _read_workbook(path: str) -> "tuple[str, str | None]":
+    """Reads an .xlsx/.xlsm as text: every worksheet, up to MAX_SHEET_ROWS x MAX_SHEET_COLS each, one row per line with
+    cells separated by ' | '. Formulas are shown as their last saved VALUES (what Excel last calculated); when a sheet
+    is cut off the output says exactly how much is shown out of how much exists, so nothing is silently dropped."""
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        return "", "openpyxl isn't installed (pip install openpyxl)"
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:  # corrupt, password-protected, not really an xlsx ...
+        return "", f"couldn't open the workbook ({type(e).__name__})"
+    try:
+        parts = []
+        for ws in wb.worksheets:
+            rows, total_rows, widest = [], 0, 0
+            for row in ws.iter_rows(values_only=True):
+                cells = [_cell_text(v) for v in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if not cells:
+                    continue                      # fully empty row
+                total_rows += 1
+                widest = max(widest, len(cells))
+                if len(rows) < MAX_SHEET_ROWS:
+                    rows.append(" | ".join(cells[:MAX_SHEET_COLS]))
+            header = f"[sheet: {ws.title}]"
+            if not rows:
+                parts.append(f"{header}\n(empty)")
+                continue
+            notes = []
+            if total_rows > len(rows):
+                notes.append(f"showing the first {len(rows)} of {total_rows} non-empty rows")
+            if widest > MAX_SHEET_COLS:
+                notes.append(f"showing the first {MAX_SHEET_COLS} of {widest} columns")
+            if notes:
+                header += " (" + "; ".join(notes) + ")"
+            parts.append(header + "\n" + "\n".join(rows))
+        return "\n\n".join(parts), None
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+
+LEGACY_XLS_NOTE = ("[this is an old-format .xls workbook, which Ember can't read directly; asking the user to re-save it "
+                   "as .xlsx (File > Save As) or paste the cells is the way forward. Do not guess its contents.]")
 
 
 VISION_GROUND_RULES = (
@@ -229,6 +294,14 @@ def _describe_one(att: dict, query: str, vision_call) -> str:
         if text:
             return _clip(text)
         return f"[no text could be extracted: {err or 'likely a scanned PDF'}]"
+    if kind == "sheet":
+        text, err = _read_workbook(path)
+        if text:
+            # The per-file clip is generous for spreadsheets, but the row/column caps already bound the size.
+            return _clip(text)
+        return f"[no data could be read from the workbook: {err or 'it appears to be empty'}]"
+    if kind == "xls":
+        return LEGACY_XLS_NOTE
     if kind == "image":
         if vision_call is None:
             return "[image attached, but vision analysis is unavailable right now (cloud tier down)]"

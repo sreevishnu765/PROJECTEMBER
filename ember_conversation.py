@@ -63,6 +63,14 @@ class EmberConversation:
         # since a remote client has no terminal for CLIConfirmationGate's
         # blocking input() to prompt on.
         self.confirm_gate = confirm_gate
+        # Working state for the tool-calling brain (ember_agent.py): what Ember just DID this conversation
+        # (tool, arguments, outcome), so "that file", "it", "the second one" can be resolved against real
+        # results instead of guessed. Per conversation, in memory, wiped with the conversation.
+        self.attachments = None            # set by the transport for the turn being sent
+        self.attachment_context = None     # [block, turns_left] kept warm for follow-up questions
+        self.attachment_files = None       # saved files still in play (for re-checks)
+        self.agent_trace: list = []
+        self.agent_refs: dict = {}
 
     def append(self, role: str, content: str, used_search: bool = False) -> None:
         with self._lock:
@@ -98,8 +106,28 @@ class EmberConversation:
         durable facts are never touched here either."""
         with self._lock:
             self.history.clear()
+            self.agent_trace.clear()
+            self.agent_refs.clear()
+            # Attachments belong to the conversation they were sent in. Without this, "New conversation" kept the old
+            # attachment block (and its "can't read this file" note) alive and re-injected it for several turns.
+            self.attachments = None
+            self.attachment_context = None
+            self.attachment_files = None
         if self.disk_session:
             self.disk_session.clear()
+
+    def record_agent_run(self, entry: dict, refs: "dict | None" = None, keep: int = 12) -> None:
+        """Remembers one executed tool call (see ember_agent.py). Bounded: only the recent past matters for
+        resolving "that"/"it"."""
+        with self._lock:
+            self.agent_trace.append(entry)
+            del self.agent_trace[:-keep]
+            if refs:
+                self.agent_refs.update({k: v for k, v in refs.items() if v})
+
+    def snapshot_agent_state(self) -> "tuple[list, dict]":
+        with self._lock:
+            return list(self.agent_trace), dict(self.agent_refs)
 
     def request_cancel(self) -> None:
         """Sets the cancel flag. Takes effect wherever code actually

@@ -443,6 +443,79 @@ def print_report(results: dict, rec: dict) -> None:
         print(f"  {k}={v}")
 
 
+def _fmt_ts(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "-"
+
+
+def learning_main(args, make_teacher=None) -> int:
+    """The passive-learning commands. They work on the voice log and the vocabulary file only — no microphone and no
+    wake-word model needed."""
+    import ember_voice_learn as vl
+    log = vl.get_log()
+    if args.voice_log_status:
+        st = log.status()
+        print(f"Voice log ({'on' if st['enabled'] else 'OFF: EMBER_VOICE_LEARN=0'}): {st['clips']} clips, {st['minutes']} min of audio, "
+              f"{_fmt_ts(st['oldest'])} .. {_fmt_ts(st['newest'])}; teacher has processed {st['teacher_done']}. "
+              f"Cap {st['cap']} clips / {st['days']} days. Folder: {st['dir']}")
+        return 0
+    if args.purge_voice_log:
+        print(f"Deleted {log.purge()} clip(s) and the index.")
+        return 0
+    from ember_stt_adapt import get_vocabulary
+    vocab = get_vocabulary()
+    if args.apply_staged:
+        pairs = vl.read_staged()
+        if not pairs:
+            print(f"Nothing staged ({vl.STAGED_PATH}).")
+            return 0
+        for h, m, status in vl.apply_corrections(pairs, vocab):
+            print(f"  {h} => {m}: {status}")
+        try:
+            os.remove(vl.STAGED_PATH)
+        except OSError:
+            pass
+        print("Applied; the staged file was cleared. The change takes effect immediately (no restart).")
+        return 0
+    # --learn
+    if not log.entries():
+        print("The voice log is empty. Use Ember by voice for a while (recording is on by default; EMBER_VOICE_LEARN=0 stops it).")
+        return 0
+    if make_teacher is None:
+        try:
+            from ember_voice import WhisperSTT
+        except ImportError:
+            print("faster-whisper isn't installed: pip install faster-whisper")
+            return 1
+        stt = WhisperSTT(model_name=args.teacher, beam_size=5)
+        make_teacher = lambda: (lambda audio: stt.transcribe(audio, apply_corrections=False))
+    print(f"Teacher: {args.teacher}, beam 5. Transcribing up to {args.learn_limit} new clips (cached after that)...")
+    samples = vl.run_teacher(log, make_teacher(), limit=args.learn_limit,
+                             progress=lambda i, n: print(f"  {i}/{n}", end="\r", flush=True))
+    print(f"\n{len(samples)} clips compared.")
+    found = vl.find_corrections(samples)
+    for title, key in (("Will apply", "apply"), ("Staged for your review (ordinary word on the heard side)", "staged")):
+        if found[key]:
+            print(f"\n{title}:")
+            for h, m, n, agree in found[key]:
+                print(f"  {h} => {m}   ({n} clips, teacher agreed {agree:.0%})")
+    if found["rejected"]:
+        print("\nNot enough evidence (left alone):")
+        for h, m, n, agree, why in found["rejected"][:15]:
+            print(f"  {h} => {m}   ({why})")
+    if not (found["apply"] or found["staged"]):
+        print("\nNothing to change yet.")
+        return 0
+    if args.dry_run:
+        print("\n--dry-run: nothing was changed.")
+        return 0
+    for h, m, status in vl.apply_corrections([(h, m) for h, m, _, _ in found["apply"]], vocab):
+        print(f"  applied: {h} => {m} ({status})")
+    vl.stage(found["staged"])
+    if found["staged"]:
+        print(f"\nReview {vl.STAGED_PATH}, delete lines you don't want, then: python voice_tune.py --apply-staged")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--from-dir", help="evaluate existing recordings instead of recording (folders hey/ ember/ wake/ neg/)")
@@ -453,7 +526,19 @@ def main(argv=None) -> int:
                     help="ALSO compare Whisper settings on the recordings (e.g. --stt base.en small.en); with no model "
                          "names, tests the current one. Downloads any model it hasn't got yet.")
     ap.add_argument("--list-devices", action="store_true")
+    learn = ap.add_argument_group("passive learning (from the utterances Ember accepted during normal use)")
+    learn.add_argument("--learn", action="store_true", help="re-transcribe your logged utterances with a slower, more accurate model "
+                       "and add the mishearings that repeat to data/stt_vocabulary.txt")
+    learn.add_argument("--dry-run", action="store_true", help="with --learn: show what would be applied/staged, change nothing")
+    learn.add_argument("--learn-limit", type=int, default=300, help="most new clips to transcribe per run (default 300)")
+    learn.add_argument("--teacher", default="small.en", help="teacher model (default small.en)")
+    learn.add_argument("--apply-staged", action="store_true", help="apply the corrections you reviewed in data/stt_staged.txt")
+    learn.add_argument("--voice-log-status", action="store_true", help="how many clips are logged")
+    learn.add_argument("--purge-voice-log", action="store_true", help="delete every logged clip, the index and the teacher cache")
     args = ap.parse_args(argv)
+
+    if args.voice_log_status or args.purge_voice_log or args.learn or args.apply_staged:
+        return learning_main(args)
 
     if not kws_ready():
         print("The wake-word model isn't installed: pip install sherpa-onnx  and  python fetch_voice_models.py --kws")

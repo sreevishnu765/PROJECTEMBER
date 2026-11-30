@@ -910,6 +910,7 @@ class WhisperSTT:
         self._beam = STT_BEAM if beam_size is None else beam_size
         self._model = None
         self._lock = threading.Lock()
+        self._tls = threading.local()
 
     def set_options(self, hotwords: "str | None" = None, beam_size: "int | None" = None) -> None:
         """Change hotwords/beam without reloading the model (used by voice_tune.py's comparisons)."""
@@ -934,7 +935,12 @@ class WhisperSTT:
                 )
         return self._model
 
-    def transcribe(self, audio: np.ndarray) -> str:
+    def last_raw(self) -> "str | None":
+        """What the model wrote on this thread's most recent transcribe(), BEFORE the vocabulary corrections. The voice
+        log (ember_voice_learn.py) stores this, so a learned correction is never learned on top of an existing one."""
+        return getattr(self._tls, "raw", None)
+
+    def transcribe(self, audio: np.ndarray, apply_corrections: bool = True) -> str:
         audio = normalize_for_stt(audio)
         vocab = None
         if STT_ADAPT and self._vocab_enabled:
@@ -972,8 +978,10 @@ class WhisperSTT:
                 parts.append(seg.text.strip())
         text = " ".join(p for p in parts if p).strip()
         if text.lower().startswith("glossary:"):       # Whisper echoing its own prompt back out of silence/noise
+            self._tls.raw = ""
             return ""
-        return vocab.correct(text) if (vocab and text) else text
+        self._tls.raw = text
+        return vocab.correct(text) if (vocab and text and apply_corrections) else text
 
 
 class VoiceEngines:
@@ -1823,6 +1831,7 @@ class VoiceSession:
         with self._lock:
             self._transcribing = True
         self._refresh_state()
+        self._stt_audio = audio
         try:
             text = (self._stt.transcribe(audio) or "").strip()
         finally:
@@ -2063,12 +2072,29 @@ class VoiceSession:
             return
 
         self._report(text, f"accepted ({trigger}{', ' + acoustic_label if acoustic else ''})")
+        self._learn_from(text, trigger, speech_ratio)
         if wake_matched:
             self._send({"type": "voice_event", "event": "wake"})
         if not re.sub(r"[^A-Za-z0-9]", "", command):
             self._on_bare_wake()
             return
         self._accept_command(command.strip(), trigger)
+
+    def _learn_from(self, text: str, trigger: str, speech_ratio: float) -> None:
+        """Keeps an ACCEPTED utterance (your voice, past the speaker lock and echo filter) for passive learning — see
+        ember_voice_learn.py. Skips noise-heavy clips and stop commands; never raises, never blocks for long."""
+        if trigger == "stop" or speech_ratio < 0.5:
+            return
+        try:
+            from ember_voice_learn import get_log
+            log = get_log()
+            if not log.enabled:
+                return
+            raw_fn = getattr(self._stt, "last_raw", None)
+            raw = raw_fn() if callable(raw_fn) else None
+            log.record(getattr(self, "_stt_audio", None), raw or text)
+        except Exception as e:
+            print(f"[ember_voice] voice log skipped (non-fatal): {e}")
 
     # ------------------------------------------------------------------ "Ember, you there?"
     def _presence_check(self) -> None:

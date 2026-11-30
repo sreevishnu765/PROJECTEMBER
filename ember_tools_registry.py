@@ -106,6 +106,28 @@ class ToolRegistry:
                 return tool, m
         return None
 
+    def get(self, name: str) -> "Tool | None":
+        """The registered tool called `name`, or None."""
+        for tool in self._tools:
+            if tool.name == name:
+                return tool
+        return None
+
+    def match_named(self, name: str, message: str) -> "tuple[Tool, re.Match] | None":
+        """Like match(), but only considers the one tool called `name`.
+
+        The tool-calling brain (ember_agent.py) already knows WHICH capability it wants, so it must not be
+        re-routed by registration order: a rendered "cancel the dentist meeting" has to reach
+        cancel_calendar_event even though an earlier, broader tool's pattern would also fire on it. The tool's own
+        guard still applies, so a handler never runs on text its author ruled out."""
+        tool = self.get(name)
+        if tool is None:
+            return None
+        m = tool.pattern.search(message)
+        if m and (tool.guard is None or tool.guard(m)):
+            return tool, m
+        return None
+
     def dispatch(self, tool: Tool, match: "re.Match", confirm_gate: "ember_confirmation.CLIConfirmationGate | None" = None, conversation=None) -> str:
         """Runs a matched tool's handler, gating on confirmation first if
         the tool is marked destructive. confirm_gate defaults to the

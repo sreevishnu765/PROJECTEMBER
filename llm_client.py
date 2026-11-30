@@ -1472,3 +1472,416 @@ def generate_stream(
         raise RuntimeError("Every tier failed to stream — Gemini, all configured fallbacks, and local.")
     except Exception as e:
         raise RuntimeError(f"Every tier failed to stream — Gemini, all configured fallbacks, and local. Local error: {e}") from e
+
+# ============================================================================
+# Agent step — native function-calling on every tier that can do it
+# ============================================================================
+# ember_agent.py (the tool-calling brain) drives a loop of "model step -> run the tools it asked for -> model
+# step ...". This is the ONE model call that loop needs: given the conversation so far and the tools on offer,
+# return either text, tool calls, or both. Everything provider-specific (Gemini Content/Part objects with their
+# thought signatures, OpenAI-style tool_calls and SSE deltas) stays in here; the loop above works on one neutral
+# message format:
+#
+#   {"role": "user",      "content": str}
+#   {"role": "assistant", "content": str, "tool_calls": [{"id","name","args"}], "raw": {...} | None}
+#   {"role": "tool",      "id": str, "name": str, "content": str, "native_id": str | None}
+#
+# Tiers, in order: the Gemini tiers (quota-tracked, fast model first, same as generate()), then every configured
+# OpenAI-compatible fallback tier. Local Ollama is deliberately NOT a tool-calling tier (see the note above
+# WEB_SEARCH_TOOL_SCHEMA: a 7B model behind /api/generate is not a reliable tool caller). When no tier can take the
+# step, chat_step() raises RuntimeError and ember_core falls back to the regex-first pipeline for that turn.
+#
+# Same rules as generate_stream(): never switch tier after text has already reached the caller (the partial text is
+# returned with .error set instead), and every network call has a timeout.
+
+import uuid as _uuid
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    args: dict
+    native_id: "str | None" = None
+
+
+@dataclass
+class StepResult:
+    text: str
+    tool_calls: list
+    source: str                      # "cloud" | "fallback"
+    model: str
+    raw: "dict | None" = None        # provider-specific assistant turn to replay verbatim (Gemini signatures)
+    error: "str | None" = None       # set when the step was cut off after text had already been delivered
+    cancelled: bool = False
+
+
+class _StepAcc:
+    """Collects what one step delivered so a mid-step failure can still report it."""
+
+    def __init__(self, emit):
+        self.parts: list = []
+        self.emit = emit
+        self.emitted = False
+        self.cancelled = False
+
+    def add_text(self, delta: str) -> None:
+        if not delta:
+            return
+        self.parts.append(delta)
+        if self.emit is not None:
+            self.emit(delta)
+            self.emitted = True
+
+    def reset(self) -> None:
+        self.parts.clear()
+        self.cancelled = False
+
+
+def tool_calling_available() -> bool:
+    """True when at least one tier that can do native function-calling is configured."""
+    return cloud_available() or any(_tier_has_key(t) for t in FALLBACK_TIERS)
+
+
+def _new_call_id() -> str:
+    return f"call_{_uuid.uuid4().hex[:10]}"
+
+
+# ---- Gemini ---------------------------------------------------------------
+
+def _gemini_tools(tools: list):
+    decls = []
+    for t in tools or []:
+        schema = t.get("parameters") or {}
+        has_params = bool((schema.get("properties") or {}))
+        kwargs = {"name": t["name"], "description": t.get("description", "")}
+        if has_params:
+            kwargs["parameters_json_schema"] = schema
+        try:
+            decls.append(types.FunctionDeclaration(**kwargs))
+        except Exception:
+            # Older google-genai builds have no parameters_json_schema: convert to types.Schema instead.
+            if has_params:
+                kwargs.pop("parameters_json_schema", None)
+                kwargs["parameters"] = _json_schema_to_genai(schema)
+            decls.append(types.FunctionDeclaration(**kwargs))
+    return [types.Tool(function_declarations=decls)] if decls else None
+
+
+def _json_schema_to_genai(schema: dict):
+    node = {"type": str(schema.get("type", "object")).upper()}
+    if schema.get("description"):
+        node["description"] = schema["description"]
+    if schema.get("enum"):
+        node["enum"] = list(schema["enum"])
+    if schema.get("properties"):
+        node["properties"] = {k: _json_schema_to_genai(v) for k, v in schema["properties"].items()}
+    if schema.get("required"):
+        node["required"] = list(schema["required"])
+    if schema.get("items"):
+        node["items"] = _json_schema_to_genai(schema["items"])
+    return types.Schema(**node)
+
+
+def _gemini_contents(messages: list) -> list:
+    """Neutral messages -> Gemini Content list.
+
+    An assistant turn that came from Gemini is replayed verbatim (its Content object carries the thought
+    signatures Gemini 3 insists on seeing again next to its own function calls). Tool activity that came from a
+    DIFFERENT provider (a mid-turn tier switch) cannot be replayed as function calls, so it is flattened into plain
+    text — the model still sees what was done and what came back."""
+    contents: list = []
+    flattened: set = set()
+
+    def add(role: str, parts: list) -> None:
+        if contents and getattr(contents[-1], "role", None) == role and not _is_replayed(contents[-1]):
+            contents[-1].parts = list(contents[-1].parts) + parts
+        else:
+            contents.append(types.Content(role=role, parts=parts))
+
+    replayed: set = set()
+
+    def _is_replayed(content) -> bool:
+        return id(content) in replayed
+
+    for m in messages:
+        role = m["role"]
+        if role == "user":
+            add("user", [types.Part(text=m["content"])])
+        elif role == "assistant":
+            raw = m.get("raw") or {}
+            if raw.get("provider") == "gemini" and raw.get("data") is not None and m.get("tool_calls"):
+                content = raw["data"]
+                contents.append(content)
+                replayed.add(id(content))
+                continue
+            text = m.get("content") or ""
+            if m.get("tool_calls"):
+                described = "; ".join(f"{c['name']}({json.dumps(c['args'], ensure_ascii=False)})" for c in m["tool_calls"])
+                text = (text + "\n" if text else "") + f"[I ran these tools: {described}]"
+                flattened.update(c["id"] for c in m["tool_calls"])
+            if text:
+                add("model", [types.Part(text=text)])
+        elif role == "tool":
+            if m["id"] in flattened:
+                add("user", [types.Part(text=f"[result of {m['name']}]: {m['content']}")])
+            else:
+                fr = {"name": m["name"], "response": {"result": m["content"]}}
+                if m.get("native_id"):
+                    fr["id"] = m["native_id"]
+                part = types.Part(function_response=types.FunctionResponse(**fr))
+                if contents and getattr(contents[-1], "role", None) == "user" and not _is_replayed(contents[-1]):
+                    contents[-1].parts = list(contents[-1].parts) + [part]
+                else:
+                    contents.append(types.Content(role="user", parts=[part]))
+    return contents
+
+
+def _chat_step_gemini(model: str, messages: list, tools: list, system_prompt: str, acc: _StepAcc, cancel_check) -> StepResult:
+    contents = _gemini_contents(messages)
+    gtools = _gemini_tools(tools)
+
+    def _config(thinking):
+        kwargs = {"automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True)}
+        if system_prompt:
+            kwargs["system_instruction"] = system_prompt
+        if gtools:
+            kwargs["tools"] = gtools
+        if thinking is not None:
+            kwargs["thinking_config"] = thinking
+        return types.GenerateContentConfig(**kwargs)
+
+    def _open(thinking):
+        stream = iter(_gemini_client.models.generate_content_stream(model=model, contents=contents, config=_config(thinking)))
+        first = next(stream, None)          # the API validates the request when the first event is pulled
+        if first is None:
+            raise ValueError(f"{model} returned an empty stream.")
+        return first, stream
+
+    first, stream = _call_with_thinking(model, _open)
+
+    all_parts: list = []
+    calls: list = []
+
+    def consume(event) -> None:
+        candidates = getattr(event, "candidates", None) or []
+        if not candidates:
+            return
+        content = getattr(candidates[0], "content", None)
+        for part in (getattr(content, "parts", None) or []):
+            all_parts.append(part)
+            fc = getattr(part, "function_call", None)
+            if fc is not None and getattr(fc, "name", None):
+                native = getattr(fc, "id", None)
+                calls.append(ToolCall(id=native or _new_call_id(), name=fc.name, args=dict(getattr(fc, "args", None) or {}), native_id=native))
+            else:
+                text = getattr(part, "text", None)
+                if text and not getattr(part, "thought", False):
+                    acc.add_text(text)
+
+    consume(first)
+    for event in stream:
+        if cancel_check is not None and cancel_check():
+            acc.cancelled = True
+            break
+        consume(event)
+
+    text = "".join(acc.parts)
+    if not text and not calls and not acc.cancelled:
+        raise ValueError(f"{model} returned neither text nor a tool call.")
+    raw = {"provider": "gemini", "data": types.Content(role="model", parts=all_parts)} if calls else None
+    return StepResult(text=text, tool_calls=calls, source="cloud", model=model, raw=raw, cancelled=acc.cancelled)
+
+
+# ---- OpenAI-compatible (Cerebras, Groq, NVIDIA NIM, Mistral) ---------------
+
+def _openai_messages(messages: list, system_prompt: str) -> list:
+    out: list = []
+    if system_prompt:
+        out.append({"role": "system", "content": system_prompt})
+    for m in messages:
+        role = m["role"]
+        if role == "user":
+            out.append({"role": "user", "content": m["content"]})
+        elif role == "assistant":
+            calls = m.get("tool_calls") or []
+            text = m.get("content") or ""
+            if not calls and not text:
+                continue
+            msg = {"role": "assistant", "content": text or None}
+            if calls:
+                msg["tool_calls"] = [
+                    {"id": c["id"], "type": "function",
+                     "function": {"name": c["name"], "arguments": json.dumps(c["args"], ensure_ascii=False)}}
+                    for c in calls
+                ]
+            out.append(msg)
+        elif role == "tool":
+            out.append({"role": "tool", "tool_call_id": m["id"], "content": m["content"]})
+    return out
+
+
+def _openai_tools(tools: list) -> list:
+    out = []
+    for t in tools or []:
+        params = t.get("parameters") or {"type": "object", "properties": {}}
+        out.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": params}})
+    return out
+
+
+def _parse_tool_args(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not str(raw).strip():
+        return {}
+    try:
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else {"_error": "arguments were not a JSON object"}
+    except (ValueError, TypeError):
+        return {"_error": "arguments were not valid JSON"}
+
+
+def _chat_step_openai(tier: dict, messages: list, tools: list, system_prompt: str, acc: _StepAcc, cancel_check) -> StepResult:
+    api_key = os.environ.get(tier["api_key_env"])
+    payload = {"model": tier["model"], "messages": _openai_messages(messages, system_prompt)}
+    if tools:
+        payload["tools"] = _openai_tools(tools)
+        payload["tool_choice"] = "auto"
+    url = f"{tier['base_url']}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    def _fail(response):
+        category = _classify_http_status(response.status_code)
+        raise ValueError(f"[{category}] {tier['name']} HTTP {response.status_code}: {response.text[:300]}")
+
+    def _streamed() -> list:
+        try:
+            response = requests.post(url, headers=headers, json={**payload, "stream": True}, timeout=(10, 30), stream=True)
+        except requests.exceptions.RequestException as e:
+            raise ValueError(f"[network_error] {tier['name']}: {e}") from e
+        if not response.ok:
+            _fail(response)
+        response.encoding = "utf-8"
+        slots: dict = {}
+        try:
+            for line in response.iter_lines(decode_unicode=True):
+                if cancel_check is not None and cancel_check():
+                    acc.cancelled = True
+                    break
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                choice = (chunk.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    acc.add_text(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    slot = slots.setdefault(tc.get("index", 0), {"id": None, "name": "", "args": ""})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name") and not slot["name"]:
+                        slot["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        slot["args"] += fn["arguments"]
+        except requests.exceptions.RequestException as e:
+            raise ValueError(f"[network_error] {tier['name']} stream broke: {e}") from e
+        finally:
+            response.close()
+        return [ToolCall(id=s["id"] or _new_call_id(), name=s["name"], args=_parse_tool_args(s["args"]))
+                for _, s in sorted(slots.items()) if s["name"]]
+
+    def _blocking() -> list:
+        data = _post_chat_completion_payload(tier, api_key, payload)
+        message = ((data.get("choices") or [{}])[0].get("message")) or {}
+        if message.get("content"):
+            acc.add_text(message["content"])
+        return [ToolCall(id=tc.get("id") or _new_call_id(), name=(tc.get("function") or {}).get("name", ""),
+                         args=_parse_tool_args((tc.get("function") or {}).get("arguments")))
+                for tc in (message.get("tool_calls") or []) if (tc.get("function") or {}).get("name")]
+
+    try:
+        calls = _streamed()
+    except ValueError as e:
+        # Some endpoints reject stream+tools together. Only worth a blocking retry when nothing was delivered yet
+        # and the failure looks like a rejected request rather than an outage.
+        if acc.emitted or "[bad_request]" not in str(e):
+            raise
+        print(f"[llm_client] {tier['name']} rejected streaming with tools ({e}); retrying without streaming.")
+        acc.reset()
+        calls = _blocking()
+
+    text = "".join(acc.parts)
+    if not text and not calls and not acc.cancelled:
+        raise ValueError(f"{tier['name']} returned neither text nor a tool call.")
+    return StepResult(text=text, tool_calls=calls, source="fallback", model=f"{tier['name']}:{tier['model']}", cancelled=acc.cancelled)
+
+
+def _post_chat_completion_payload(tier: dict, api_key: str, payload: dict) -> dict:
+    """Blocking /chat/completions with an arbitrary payload (the agent step's tools + history)."""
+    try:
+        response = requests.post(f"{tier['base_url']}/chat/completions", headers={"Authorization": f"Bearer {api_key}"},
+                                 json=payload, timeout=30)
+    except requests.exceptions.RequestException as e:
+        raise ValueError(f"[network_error] {tier['name']}: {e}") from e
+    if not response.ok:
+        category = _classify_http_status(response.status_code)
+        raise ValueError(f"[{category}] {tier['name']} HTTP {response.status_code}: {response.text[:300]}")
+    return response.json()
+
+
+# ---- The entry point --------------------------------------------------------
+
+def chat_step(messages: list, tools: list, system_prompt: str = "", stream_callback=None, cancel_check=None) -> StepResult:
+    """One model step with function-calling. `tools` is a list of {"name","description","parameters"(JSON schema)}.
+    stream_callback(text_delta) receives reply text as it arrives. Raises RuntimeError when no tier could take the
+    step and nothing had been delivered (the caller then uses its non-agent path)."""
+    t0 = time.perf_counter()
+    errors: list = []
+    acc = _StepAcc(stream_callback)
+
+    def attempt(label: str, call):
+        acc.reset()
+        try:
+            result = call()
+            return result
+        except Exception as e:
+            if acc.emitted:
+                # Text already reached the person: surface the interruption, do not silently switch provider.
+                print(f"[llm_client] {label} was cut off mid-step ({e}).")
+                return StepResult(text="".join(acc.parts), tool_calls=[], source="cloud", model=label, error=str(e))
+            print(f"[llm_client] {label} failed the agent step ({e}); trying next option.")
+            errors.append(f"{label}: {e}")
+            return None
+
+    if cloud_available():
+        for tier in CLOUD_TIERS:
+            model = tier["model"]
+            if not _quota.can_use(model):
+                continue
+            result = attempt(model, lambda m=model: _chat_step_gemini(m, messages, tools, system_prompt, acc, cancel_check))
+            if result is not None:
+                _quota.record(model)
+                print(f"[llm_client] {model} agent step in {time.perf_counter() - t0:.1f}s "
+                      f"({len(result.tool_calls)} tool call(s), {len(result.text)} chars)")
+                return result
+    for tier in FALLBACK_TIERS:
+        if not _tier_has_key(tier):
+            continue
+        if tier["rpd"] is not None and not _quota.can_use(tier["model"]):
+            continue
+        label = f"{tier['name']}:{tier['model']}"
+        result = attempt(label, lambda t=tier: _chat_step_openai(t, messages, tools, system_prompt, acc, cancel_check))
+        if result is not None:
+            if tier["rpd"] is not None:
+                _quota.record(tier["model"])
+            print(f"[llm_client] {label} agent step in {time.perf_counter() - t0:.1f}s "
+                  f"({len(result.tool_calls)} tool call(s), {len(result.text)} chars)")
+            return result
+    raise RuntimeError("No tool-calling backend could take this step: " + ("; ".join(errors) or "none configured"))

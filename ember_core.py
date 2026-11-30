@@ -50,6 +50,9 @@ import ember_life
 import ember_profile
 import ember_research
 import ember_attachments
+import ember_agent
+import ember_counts
+import ember_agent_tools
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 _MEMORY_DB_PATH = os.path.join(_PROJECT_ROOT, "data", "ember_memory.db")
@@ -1943,6 +1946,149 @@ _UNROUTED_REMINDER_ACTION_RE = re.compile(
 )
 
 
+# ---- The tool-calling brain (see ember_agent.py) ----------------------------------------------------------------
+# Deterministic, regex-decided paths that stay in front of the model: they are instant, free, and must never depend
+# on a model being reachable or sensible — interrupt/stop, time/date, status, clearing context, the whole-utterance
+# power words, and answers to a pending "which one?" or speech-teaching command.
+_LOCAL_COMMAND_INTENTS = frozenset({
+    "INTERRUPT", "GET_TIME", "GET_DATE", "GET_DAY", "GET_DATETIME", "STATUS", "DIAGNOSE", "CLEAR_CONTEXT", "NEW_CONVERSATION",
+})
+_FAST_ACTION_TOOLS = frozenset({
+    "terminate_laptop", "lights_out", "cancel_shutdown", "shutdown_later_unsupported", "resolve_reminder_choice",
+    "teach_speech_correction", "teach_speech_term",
+})
+
+AGENT_ADDENDUM = (
+    "You can act, not just talk: you have tools for the user's reminders, timers, calendar, dated plans, profile, files, "
+    "apps, memory, the web and the laptop. Rules:\n"
+    "- To do something or look something up in the user's own world, call the tool. Never say you did something unless a "
+    "tool returned success in THIS turn; if a tool fails or is declined, say so plainly, with the reason it gave.\n"
+    "- Report what the tool actually returned, briefly and in your own voice. Do not add details it did not give.\n"
+    "- If the request is ambiguous, a file/event/reminder could be several things, or something you need is missing (a "
+    "time, a name, a destination), call ask_user with ONE short question. Never guess the target of a delete or a change.\n"
+    "- 'it', 'that', 'the second one' refer to the recent actions listed below, if any; if they don't settle it, ask.\n"
+    "- Pass dates and times to tools in the user's own words ('tomorrow at 5pm'); use get_datetime or resolve_time when you "
+    "need the real date yourself.\n"
+    "- Questions about the user's own life or past statements: recall_memory first. Current events, scores, race times, "
+    "prices: web_search first. Plain conversation and general knowledge need no tool.\n"
+    "- Keep your usual brevity. Do not narrate tool use ('I will now call...')."
+)
+
+_toolbox = None
+_toolbox_lock = __import__("threading").Lock()
+
+
+def _get_toolbox():
+    global _toolbox
+    with _toolbox_lock:
+        if _toolbox is None:
+            _toolbox = ember_agent_tools.build_toolbox(sys.modules[__name__])
+        return _toolbox
+
+
+def _agent_enabled() -> bool:
+    return os.environ.get("EMBER_AGENT", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _agent_route(intent: str, payload, conversation) -> bool:
+    """True when this turn should go to the tool-calling brain instead of the regex-first pipeline."""
+    if not _agent_enabled() or not llm_client.tool_calling_available():
+        return False
+    if getattr(conversation, "attachments", None):
+        return False                       # a message with files attached is a question about those files
+    if intent == "action":
+        return payload[0].name not in _FAST_ACTION_TOOLS
+    if intent == "command":
+        return payload.intent not in _LOCAL_COMMAND_INTENTS
+    return intent == "chat"                # search/verify keep their evidence-first pipeline
+
+
+def _run_registry_tool(tool_name: str, utterance: str, conversation=None, last_reply: "str | None" = None) -> "tuple[bool, str]":
+    """Runs ONE named registry tool on a canonical sentence — the bridge the model's structured tool calls cross to reach
+    the existing, tested handlers, with their guards and confirmation gate intact. Returns (reached_handler, text)."""
+    found = _tool_registry.match_named(tool_name, utterance)
+    if found is None:
+        return False, f"I couldn't turn that into a valid '{tool_name}' request, so nothing was done."
+    return True, _dispatch_action(found, last_reply, conversation=conversation)
+
+
+def _run_agent_turn(user_input: str, conversation, system_prompt: str, history_snapshot: list, stream_callback, t_turn: float):
+    """One turn through the tool-calling loop. Returns (tag, reply) or None when the loop could not start at all (no
+    tool-calling backend reachable) — nothing has been said or done in that case, so the caller uses the old pipeline."""
+    try:
+        toolbox = _get_toolbox()
+        last_reply = next((t["content"] for t in reversed(history_snapshot) if t["role"] == "assistant"), None)
+        prompt = system_prompt + "\n\n" + AGENT_ADDENDUM
+        working = ember_agent.render_working_context(conversation)
+        if working:
+            prompt += "\n\n" + working
+        res = ember_agent.run_agent(
+            user_input, toolbox=toolbox, step_fn=llm_client.chat_step, system_prompt=prompt, history=history_snapshot,
+            conversation=conversation, stream_callback=stream_callback, cancel_check=conversation.is_cancelled,
+            last_reply=last_reply,
+        )
+    except Exception as e:
+        print(f"[ember_core] agent unavailable for this turn ({e}); using the regex-first pipeline.")
+        return None
+
+    reply_text = res.text or ""
+    if not res.cancelled and not res.error and res.ended_by == "final":
+        reply_text = _enforce_count(user_input, reply_text, system_prompt, history_snapshot, conversation, stream_callback)
+    history_text = reply_text
+    if res.cancelled:
+        reply_text = reply_text or "Cancelled, sir."
+        _append_history("user", user_input, conversation=conversation)
+        _append_history("assistant", reply_text, conversation=conversation)
+        return "cancelled", reply_text
+    if res.error:
+        print(f"[ember_core] agent reply cut off: {res.error}")
+        note = "[The reply was cut off by a provider error, sir. Say \"continue\" and I'll pick it up.]"
+        reply_text = f"{reply_text}\n\n{note}" if reply_text else note
+    model = res.model or "unknown"
+    tag = (model if res.source in ("cloud", "fallback") else "local") + ("+search" if res.grounded else "")
+    ran = ", ".join(f"{r.name}{'' if r.ok else '(failed)'}" for r in res.runs) or "none"
+    print(f"[ember_core] agent turn: {res.steps} step(s), tools: {ran}, ended by {res.ended_by}"
+          f"{', guard=' + res.guard if res.guard else ''}, {time.perf_counter() - t_turn:.1f}s")
+
+    memory_candidate = extract_memory_candidate(user_input)
+    if memory_candidate:
+        store_result = memory.remember(memory_candidate, llm_client.embed)
+        if store_result.get("warning"):
+            print(f"[ember_core] {store_result['warning']}")
+    _append_history("user", user_input, conversation=conversation)
+    _append_history("assistant", history_text or reply_text, used_search=res.grounded, conversation=conversation)
+    return tag, reply_text
+
+
+def _enforce_count(user_input: str, reply_text: str, system_prompt: str, history_snapshot: list, conversation, stream_callback) -> str:
+    """"Give me 10-15 topics" got seven (2026-11-05). When the user asked for a count and the reply is a list that stopped
+    short, ONE continuation call fills in the missing items (see ember_counts.py for the narrow conditions)."""
+    if getattr(conversation, "spoken_reply", False):
+        return reply_text
+    short = ember_counts.shortfall(user_input, reply_text)
+    if short is None or conversation.is_cancelled():
+        return reply_text
+    have, want = short
+    print(f"[ember_core] asked for {want}+ items, reply has {have}: requesting the rest.")
+    try:
+        result = llm_client.generate(
+            ember_counts.continuation_prompt(have, want), system_prompt=system_prompt, use_search=False,
+            history=list(history_snapshot) + [{"role": "user", "content": user_input}, {"role": "assistant", "content": reply_text}],
+        )
+    except RuntimeError as e:
+        print(f"[ember_core] count continuation unavailable ({e}); leaving the reply as it is.")
+        return reply_text
+    extra = ember_counts.clean_continuation(result.text)
+    if not extra:
+        return reply_text
+    if stream_callback is not None:
+        try:
+            stream_callback("\n" + extra)
+        except Exception as e:
+            print(f"[ember_core] stream callback failed (non-fatal): {e}")
+    return reply_text + "\n" + extra
+
+
 def _unrouted_reminder_reply(message: str) -> "str | None":
     """Safety net. A reminder/timer/alarm COMMAND that no tool claimed used to go to the language model, which
     would reply "Done, sir, cancelled" without doing anything. Say plainly that nothing happened instead."""
@@ -2676,6 +2822,12 @@ def process_turn(user_input: str, conversation: "EmberConversation | None" = Non
     verified_via_evidence = False
     search_evidence_used = False
 
+    if _agent_route(intent, action_payload, conversation):
+        agent_out = _run_agent_turn(user_input, conversation, system_prompt, history_snapshot, stream_callback, _t_turn)
+        if agent_out is not None:
+            return agent_out
+        # fell through: the regex-first pipeline below handles this turn exactly as it always did
+
     if intent == "chat":
         unrouted = _unrouted_reminder_reply(user_input)
         if unrouted:
@@ -2903,6 +3055,8 @@ def process_turn(user_input: str, conversation: "EmberConversation | None" = Non
             _append_history("user", user_input, conversation=conversation)
             _append_history("assistant", reply_text, conversation=conversation)
             return "cancelled", reply_text
+        if not (final_chunk and final_chunk.error):
+            reply_text = _enforce_count(user_input, reply_text, system_prompt, history_snapshot, conversation, stream_callback)
         # What goes into HISTORY is only what the model actually wrote. The failure
         # note below is for the person reading the chat; it must never be fed back
         # to the model (it used to be, so Ember then talked about "a server timeout"
@@ -2998,6 +3152,8 @@ def process_turn(user_input: str, conversation: "EmberConversation | None" = Non
         # grounding happened via injected text, not via Gemini's
         # own tool or a fallback tier's tool call).
 
+    reply_text = _enforce_count(user_input, reply_text, system_prompt, history_snapshot, conversation, stream_callback)
+
     memory_candidate = extract_memory_candidate(user_input)
     if memory_candidate:
         store_result = memory.remember(memory_candidate, llm_client.embed)
@@ -3035,7 +3191,15 @@ def warm_up_models() -> None:
     Gemini connection) so the FIRST real turn isn't slower than every later one. Call once after
     startup_check(); returns immediately."""
     import threading
-    threading.Thread(target=llm_client.warm_up, name="ember-warmup", daemon=True).start()
+
+    def _warm():
+        llm_client.warm_up()
+        try:
+            _get_toolbox().build_index()      # embeds the tool cards once, so per-turn tool selection is instant
+        except Exception as e:
+            print(f"[ember_core] tool index warm-up skipped ({e}); every tool will be offered each turn.")
+
+    threading.Thread(target=_warm, name="ember-warmup", daemon=True).start()
 
 
 def run() -> None:
